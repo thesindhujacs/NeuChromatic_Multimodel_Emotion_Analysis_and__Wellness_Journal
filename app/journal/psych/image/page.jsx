@@ -4,17 +4,8 @@ import { auth } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
 import { useRouter } from "next/navigation";
 import { updateSession } from "@/lib/db";
-
-const EMOTION_IMAGES = [
-  { url: "https://images.unsplash.com/photo-1518020382113-a7e8fc38eac9?w=800", title: "Alone in the storm", tags: "dramatic, dark, solitary" },
-  { url: "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=800", title: "Golden light", tags: "warm, hopeful, peaceful" },
-  { url: "https://images.unsplash.com/photo-1474540412665-1cdae210ae6b?w=800", title: "Empty road ahead", tags: "uncertain, journey, open" },
-  { url: "https://images.unsplash.com/photo-1500534314209-a25ddb2bd429?w=800", title: "Ocean waves", tags: "powerful, overwhelming, free" },
-  { url: "https://images.unsplash.com/photo-1419242902214-272b3f66ee7a?w=800", title: "Starry night", tags: "wonder, vastness, calm" },
-  { url: "https://images.unsplash.com/photo-1516912481808-3406841bd33c?w=800", title: "Winter silence", tags: "cold, lonely, still" },
-  { url: "https://images.unsplash.com/photo-1490750967868-88df5691cc37?w=800", title: "Spring blooming", tags: "joy, renewal, growth" },
-  { url: "https://images.unsplash.com/photo-1511497584788-876760111969?w=800", title: "Deep forest", tags: "mysterious, lost, searching" },
-];
+import { getRandomImage, computeAgreement } from "@/lib/imageBank";
+import { useSpeechRecognition } from "@/lib/useSpeechRecognition";
 
 export default function ImageReactionPage() {
   const [user, setUser] = useState(null);
@@ -22,18 +13,36 @@ export default function ImageReactionPage() {
   const [response, setResponse] = useState("");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [agreement, setAgreement] = useState(null);
   const router = useRouter();
+
+  const { isListening, transcript, isSupported, startListening, stopListening, resetTranscript } = useSpeechRecognition();
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
       if (!u) router.push("/login");
       else {
         setUser(u);
-        setImage(EMOTION_IMAGES[Math.floor(Math.random() * EMOTION_IMAGES.length)]);
+        setImage(getRandomImage());
       }
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (transcript) {
+      setResponse((prev) => {
+        const base = prev.replace(/\s+$/, "");
+        return (base ? base + " " : "") + transcript;
+      });
+      resetTranscript();
+    }
+  }, [transcript]);
+
+  const handleMicToggle = () => {
+    if (isListening) stopListening();
+    else startListening();
+  };
 
   const handleAnalyze = async () => {
     if (response.trim().length < 10) return;
@@ -50,9 +59,21 @@ export default function ImageReactionPage() {
       if (data.success) {
         setResult(data.data);
 
-        const imageReactionData = { image: image.title, response, emotion: data.data };
+        // Validation experiment — compare AI-detected emotion against
+        // the documented ground-truth category for this stimulus image.
+        const agreementResult = computeAgreement(image.category, data.data.primaryEmotion);
+        setAgreement(agreementResult);
 
-        // Update localStorage
+        const imageReactionData = {
+          image: image.title,
+          response,
+          emotion: data.data,
+          expectedEmotion: image.category,
+          valence: image.valence,
+          arousal: image.arousal,
+          agreement: agreementResult
+        };
+
         const key = "neuchromatic_current_" + user.uid;
         const session = JSON.parse(localStorage.getItem(key) || "{}");
         session.imageReaction = imageReactionData;
@@ -65,7 +86,6 @@ export default function ImageReactionPage() {
           localStorage.setItem(sessionsKey, JSON.stringify(sessions));
         }
 
-        // Update Supabase
         if (session.dbId) {
           await updateSession(session.dbId, { image_reaction: imageReactionData });
         }
@@ -75,6 +95,12 @@ export default function ImageReactionPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const agreementStyle = {
+    full: { bg: "#D1FAE5", text: "#059669", label: "Full agreement" },
+    partial: { bg: "#FEF3C7", text: "#D97706", label: "Partial agreement" },
+    none: { bg: "#FEE2E2", text: "#DC2626", label: "No agreement" }
   };
 
   return (
@@ -142,12 +168,27 @@ export default function ImageReactionPage() {
               background: "white", borderRadius: "20px", padding: "28px",
               boxShadow: "0 4px 20px rgba(0,0,0,0.06)", marginBottom: "20px"
             }}>
-              <label style={{
-                display: "block", fontSize: "15px", fontWeight: "500",
-                color: "#374151", marginBottom: "12px"
-              }}>
-                Describe what you feel when you look at this image...
-              </label>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+                <label style={{ fontSize: "15px", fontWeight: "500", color: "#374151" }}>
+                  Describe what you feel when you look at this image...
+                </label>
+                {isSupported && (
+                  <button
+                    onClick={handleMicToggle}
+                    style={{
+                      display: "flex", alignItems: "center", gap: "6px",
+                      padding: "6px 14px", borderRadius: "20px",
+                      border: isListening ? "1.5px solid #EF4444" : "1.5px solid #EC4899",
+                      background: isListening ? "#FEF2F2" : "#FCE7F3",
+                      color: isListening ? "#EF4444" : "#EC4899",
+                      fontSize: "12px", fontWeight: "500", cursor: "pointer",
+                      fontFamily: "Inter, sans-serif", flexShrink: 0
+                    }}
+                  >
+                    {isListening ? "● Listening..." : "🎤 Speak"}
+                  </button>
+                )}
+              </div>
               <textarea
                 value={response}
                 onChange={(e) => setResponse(e.target.value)}
@@ -183,7 +224,7 @@ export default function ImageReactionPage() {
             <div style={{
               background: result.emotionColor || "#EC4899",
               borderRadius: "24px", padding: "40px", textAlign: "center",
-              marginBottom: "24px",
+              marginBottom: "20px",
               boxShadow: "0 12px 40px " + (result.emotionColor || "#EC4899") + "44"
             }}>
               <div style={{ fontSize: "64px", marginBottom: "12px" }}>🖼️</div>
@@ -198,6 +239,40 @@ export default function ImageReactionPage() {
               }}>Intensity: {result.intensity}/10</div>
               <p style={{ color: "rgba(255,255,255,0.9)", fontSize: "16px", lineHeight: 1.7 }}>
                 {result.explanation}
+              </p>
+            </div>
+
+            {/* Research validation panel */}
+            <div style={{
+              background: "white", borderRadius: "20px", padding: "24px",
+              marginBottom: "20px", boxShadow: "0 4px 20px rgba(0,0,0,0.06)",
+              border: "1.5px dashed #E5E7EB"
+            }}>
+              <h3 style={{
+                fontFamily: "'Playfair Display', serif", fontSize: "16px",
+                color: "#1C1C2E", marginBottom: "16px"
+              }}>🔬 Validation Panel <span style={{ fontSize: "12px", color: "#9CA3AF", fontWeight: "400" }}>(research data)</span></h3>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "12px", marginBottom: "16px" }}>
+                <div style={{ background: "#F3F4F6", borderRadius: "10px", padding: "12px", textAlign: "center" }}>
+                  <p style={{ fontSize: "11px", color: "#9CA3AF", marginBottom: "4px" }}>Expected</p>
+                  <p style={{ fontSize: "14px", fontWeight: "700", color: "#374151" }}>{image.category}</p>
+                </div>
+                <div style={{ background: "#F3F4F6", borderRadius: "10px", padding: "12px", textAlign: "center" }}>
+                  <p style={{ fontSize: "11px", color: "#9CA3AF", marginBottom: "4px" }}>Detected</p>
+                  <p style={{ fontSize: "14px", fontWeight: "700", color: "#374151", textTransform: "capitalize" }}>{result.primaryEmotion}</p>
+                </div>
+                <div style={{
+                  background: agreementStyle[agreement]?.bg || "#F3F4F6",
+                  borderRadius: "10px", padding: "12px", textAlign: "center"
+                }}>
+                  <p style={{ fontSize: "11px", color: "#9CA3AF", marginBottom: "4px" }}>Agreement</p>
+                  <p style={{ fontSize: "14px", fontWeight: "700", color: agreementStyle[agreement]?.text || "#374151" }}>
+                    {agreementStyle[agreement]?.label || "—"}
+                  </p>
+                </div>
+              </div>
+              <p style={{ fontSize: "12px", color: "#9CA3AF", lineHeight: 1.6 }}>
+                Stimulus Valence: {image.valence > 0 ? "+" : ""}{image.valence} · Arousal: {image.arousal} (Russell's Circumplex Model). This comparison is logged for emotion-detection validation across your sessions.
               </p>
             </div>
 

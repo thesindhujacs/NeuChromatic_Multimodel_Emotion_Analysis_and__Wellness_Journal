@@ -120,3 +120,39 @@ textarea.input-field {
   background: #c4b5fd;
   border-radius: 10px;
 }
+
+/* ---------- Batch 4: polish ---------- */
+:focus-visible { outline: 3px solid rgba(124, 58, 237, 0.45); outline-offset: 2px; border-radius: 8px; }
+button:disabled { cursor: not-allowed; }
+html { scroll-behavior: smooth; }
+
+.page-fade { animation: pageFade 0.45s ease both; }
+@keyframes pageFade { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes ncToast { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
+@keyframes ncBounce { 0%, 80%, 100% { transform: scale(0.7); opacity: 0.5; } 40% { transform: scale(1); opacity: 1; } }
+
+/* Neu avatar */
+.neu-avatar { position: relative; display: inline-block; flex-shrink: 0; }
+.neu-idle { animation: neuFloat 4s ease-in-out infinite; }
+.neu-eyes { transform-box: fill-box; transform-origin: center; animation: neuBlink 5s infinite; }
+.neu-talk { transform-box: fill-box; transform-origin: center; animation: neuTalk 0.32s ease-in-out infinite alternate; }
+.neu-ring { position: absolute; inset: -4px; border-radius: 50%; border: 2px solid #7C3AED; opacity: 0; }
+.neu-thinking .neu-ring { animation: neuRing 1.2s ease-out infinite; }
+.neu-speaking .neu-ring { border-color: #0D9488; animation: neuRing 1.8s ease-out infinite; }
+@keyframes neuFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-3px); } }
+@keyframes neuBlink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(0.1); } }
+@keyframes neuTalk { from { transform: scaleY(0.35); } to { transform: scaleY(1.1); } }
+@keyframes neuRing { 0% { opacity: 0.7; transform: scale(0.95); } 100% { opacity: 0; transform: scale(1.35); } }
+
+/* Pragmatic mobile pass (the app uses inline styles, so these use !important) */
+@media (max-width: 720px) {
+  nav { padding: 14px 16px !important; }
+  [style*="repeat(3, 1fr)"], [style*="repeat(4, 1fr)"] { grid-template-columns: repeat(2, 1fr) !important; }
+  [style*="min-height: 100vh"][style*="display: flex"] { flex-direction: column !important; }
+  [style*="padding: 60px"] { padding: 28px 20px !important; }
+  [style*="gap: 32px"] { flex-direction: column !important; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

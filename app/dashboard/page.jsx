@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { auth } from "@/lib/firebase";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { useRouter } from "next/navigation";
+import HomeExtras from "@/components/HomeExtras";
 
 export default function DashboardPage() {
   const [user, setUser] = useState(null);
@@ -129,7 +130,7 @@ export default function DashboardPage() {
           Choose your path — explore your emotions or review your progress.
         </p>
       </div>
-
+      <HomeExtras />
       {/* Two Big Cards */}
       <div style={{
         display: "flex",

@@ -3,285 +3,193 @@ import { useState, useEffect, useRef } from "react";
 import { auth } from "@/lib/firebase";
 import { onAuthStateChanged } from "firebase/auth";
 import { useRouter } from "next/navigation";
+import { updateSession } from "@/lib/db";
+import { slimContext } from "@/lib/payload";
+import NeuAvatar from "@/components/NeuAvatar";
+import VoiceButton from "@/components/VoiceButton";
+
+function Typed({ text, onDone, onTick }) {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) setN(text.length);
+  }, [text]);
+  useEffect(() => {
+    if (n >= text.length) { onDone && onDone(); return; }
+    const t = setTimeout(() => { setN((v) => Math.min(v + 2, text.length)); onTick && onTick(); }, 18);
+    return () => clearTimeout(t);
+  }, [n, text]);
+  return <>{text.slice(0, n)}</>;
+}
 
 export default function ChatbotPage() {
+  const router = useRouter();
   const [user, setUser] = useState(null);
+  const [session, setSession] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [context, setContext] = useState(null);
-  const [questionCount, setQuestionCount] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [asked, setAsked] = useState(0);
   const [done, setDone] = useState(false);
+  const [typingIdx, setTypingIdx] = useState(-1);
   const bottomRef = useRef(null);
-  const router = useRouter();
+  const started = useRef(false);
+
+  const scrollDown = () => bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  useEffect(() => { scrollDown(); }, [messages, busy]);
+
+  const callBot = async (history, n, s) => {
+    try {
+      const res = await fetch("/api/chatbot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: history.slice(-10).map(({ role, content }) => ({ role, content })),
+          context: slimContext(s),
+          questionNumber: n,
+        }),
+      });
+      const data = await res.json();
+      if (data.success && data.message) return data;
+    } catch (e) {}
+    return { message: "I'm having a little trouble connecting. Could you say that again in a moment?", advance: false, failed: true };
+  };
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (u) => {
       if (!u) { router.push("/login"); return; }
       setUser(u);
-      const session = JSON.parse(localStorage.getItem("neuchromatic_current_" + u.uid) || "{}");
-      
-      // Guard — redirect if no session
-      if (!session.emotion?.primaryEmotion) {
-        router.push("/journal");
-        return;
-      }
-      
-      setContext(session);
-      const firstMessage = await getAIResponse([], session, 0);
-      setMessages([{ role: "assistant", content: firstMessage }]);
-      setQuestionCount(1);
+      let s = {};
+      try { s = JSON.parse(localStorage.getItem("neuchromatic_current_" + u.uid) || "{}"); } catch (e) {}
+      if (!s.emotion?.primaryEmotion) { router.push("/journal"); return; }
+      setSession(s);
+      if (started.current) return;
+      started.current = true;
+      setBusy(true);
+      const data = await callBot([], 0, s);
+      setMessages([{ role: "assistant", content: data.message }]);
+      setTypingIdx(0);
+      setAsked(1);
+      setBusy(false);
     });
     return () => unsub();
   }, []);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
-
-  const getAIResponse = async (msgs, ctx, qCount) => {
+  const persist = async (finalMessages) => {
+    let dbId = session?.dbId;
     try {
-      const res = await fetch("/api/chatbot", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: msgs, context: ctx, questionNumber: qCount })
-      });
-      const data = await res.json();
-      return data.message || "I'm here with you. Tell me more about how you're feeling.";
-    } catch (e) {
-      return "I'm here with you. Tell me more about how you're feeling.";
-    }
+      const key = "neuchromatic_current_" + user.uid;
+      const cur = JSON.parse(localStorage.getItem(key) || "{}");
+      cur.chatbot = finalMessages;
+      dbId = cur.dbId || dbId;
+      localStorage.setItem(key, JSON.stringify(cur));
+      const sk = "neuchromatic_sessions_" + user.uid;
+      const list = JSON.parse(localStorage.getItem(sk) || "[]");
+      const i = dbId ? list.findIndex((x) => x.dbId === dbId) : -1;
+      const idx = i >= 0 ? i : list.length - 1;
+      if (idx >= 0) { list[idx].chatbot = finalMessages; localStorage.setItem(sk, JSON.stringify(list)); }
+    } catch (e) { console.log("cache skipped"); }
+    try {
+      if (dbId) await updateSession(dbId, { chatbot_messages: finalMessages });
+    } catch (e) {}
   };
 
-  const handleSend = async () => {
-    if (!input.trim() || loading) return;
-    const userMsg = { role: "user", content: input };
-    const newMessages = [...messages, userMsg];
-    setMessages(newMessages);
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy || done || typingIdx >= 0) return;
+    const history = [...messages, { role: "user", content: text }];
+    setMessages(history);
     setInput("");
-    setLoading(true);
+    setBusy(true);
 
-    if (questionCount >= 3) {
-      // Final closing message
-      const closing = await getAIResponse(newMessages, context, 4);
-      setMessages([...newMessages, { role: "assistant", content: closing }]);
-      setDone(true);
+    const n = asked >= 3 ? 4 : asked;
+    const data = await callBot(history, n, session);
+    const next = [...history, { role: "assistant", content: data.message }];
+    setMessages(next);
+    setTypingIdx(next.length - 1);
+    setBusy(false);
 
-      // Save chatbot conversation to session
-      const key = `neuchromatic_current_${user.uid}`;
-      const session = JSON.parse(localStorage.getItem(key) || "{}");
-      session.chatbot = [...newMessages, { role: "assistant", content: closing }];
-      localStorage.setItem(key, JSON.stringify(session));
-
-      const sessionsKey = `neuchromatic_sessions_${user.uid}`;
-      const sessions = JSON.parse(localStorage.getItem(sessionsKey) || "[]");
-      if (sessions.length > 0) {
-        sessions[sessions.length - 1].chatbot = session.chatbot;
-        localStorage.setItem(sessionsKey, JSON.stringify(sessions));
-        // Update Supabase
-if (session.dbId) {
-  const { updateSession } = await import("@/lib/db");
-  await updateSession(session.dbId, {
-    chatbot_messages: [...newMessages, { role: "assistant", content: closing }]
-  });
-}
-      }
-    } else {
-      const reply = await getAIResponse(newMessages, context, questionCount);
-      setMessages([...newMessages, { role: "assistant", content: reply }]);
-      setQuestionCount(prev => prev + 1);
-    }
-    setLoading(false);
+    if (n === 4 && !data.failed) { setDone(true); await persist(next); }
+    else if (data.advance !== false) setAsked((a) => a + 1);
   };
 
-  const handleKeyDown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
+  const avatarState = busy ? "thinking" : typingIdx >= 0 ? "speaking" : "idle";
 
   return (
     <div style={{ minHeight: "100vh", background: "#FDFBF7", fontFamily: "'Inter', sans-serif", display: "flex", flexDirection: "column" }}>
-      {/* Nav */}
-      <nav style={{
-        display: "flex", justifyContent: "space-between", alignItems: "center",
-        padding: "20px 48px", background: "white",
-        borderBottom: "1px solid #F3F4F6", boxShadow: "0 1px 12px rgba(0,0,0,0.04)"
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "10px", cursor: "pointer" }}
-          onClick={() => router.push("/dashboard")}>
+      <nav style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "16px 48px", background: "white", borderBottom: "1px solid #F3F4F6" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", cursor: "pointer" }} onClick={() => router.push("/dashboard")}>
           <span style={{ fontSize: "24px" }}>🧠</span>
-          <span style={{
-            fontFamily: "'Playfair Display', serif", fontSize: "20px", fontWeight: "700",
-            background: "linear-gradient(135deg, #7C3AED, #0D9488)",
-            WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent"
-          }}>NeuChromatic</span>
+          <span style={{ fontFamily: "'Playfair Display', serif", fontSize: "20px", fontWeight: "700", background: "linear-gradient(135deg, #7C3AED, #0D9488)", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" }}>NeuChromatic</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <div style={{
-            background: "#EDE9FE", borderRadius: "20px", padding: "6px 16px",
-            fontSize: "13px", color: "#7C3AED", fontWeight: "500"
-          }}>
-            Step 5 of 6 · Question {Math.min(questionCount, 3)} of 3
-          </div>
-          <button onClick={() => router.push("/journal/psych/color")} style={{
-            background: "none", border: "1.5px solid #E5E7EB", borderRadius: "10px",
-            padding: "8px 18px", cursor: "pointer", fontSize: "14px", color: "#6B7280", fontFamily: "Inter, sans-serif"
-          }}>← Back</button>
+          <span style={{ background: "#EDE9FE", borderRadius: "20px", padding: "6px 16px", fontSize: "13px", color: "#7C3AED", fontWeight: "500" }}>
+            Step 5 of 6 · {done ? "Complete" : "Question " + Math.min(Math.max(asked, 1), 3) + " of 3"}
+          </span>
+          <button onClick={() => router.push("/journal/psych/color")} style={{ background: "none", border: "1.5px solid #E5E7EB", borderRadius: "10px", padding: "8px 18px", cursor: "pointer", fontSize: "14px", color: "#6B7280", fontFamily: "Inter, sans-serif" }}>← Back</button>
         </div>
       </nav>
 
-      {/* Chat Header */}
-      <div style={{
-        background: "linear-gradient(135deg, #7C3AED, #0D9488)",
-        padding: "24px 48px", color: "white"
-      }}>
+      <div style={{ background: "linear-gradient(135deg, #7C3AED, #0D9488)", padding: "22px 48px", color: "white" }}>
         <div style={{ maxWidth: "760px", margin: "0 auto", display: "flex", alignItems: "center", gap: "16px" }}>
-          <div style={{
-            width: "48px", height: "48px", borderRadius: "50%",
-            background: "rgba(255,255,255,0.2)",
-            display: "flex", alignItems: "center", justifyContent: "center", fontSize: "24px"
-          }}>🤖</div>
+          <NeuAvatar state={avatarState} size={56} />
           <div>
-            <h2 style={{ fontFamily: "'Playfair Display', serif", fontSize: "20px", fontWeight: "700", margin: 0 }}>
-              Neu — Your AI Companion
-            </h2>
+            <h2 style={{ fontFamily: "'Playfair Display', serif", fontSize: "20px", fontWeight: "700", margin: 0 }}>Neu, your reflection companion</h2>
             <p style={{ fontSize: "13px", opacity: 0.85, margin: "4px 0 0" }}>
-              Here to help you reflect deeper on your emotions today
+              {busy ? "Thinking..." : typingIdx >= 0 ? "Speaking..." : "Listening. Take your time."}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Messages */}
-      <div style={{
-        flex: 1, overflowY: "auto", padding: "32px 24px",
-        maxWidth: "760px", width: "100%", margin: "0 auto"
-      }}>
-        {messages.map((msg, i) => (
-          <div key={i} style={{
-            display: "flex",
-            justifyContent: msg.role === "user" ? "flex-end" : "flex-start",
-            marginBottom: "20px"
-          }}>
-            {msg.role === "assistant" && (
-              <div style={{
-                width: "36px", height: "36px", borderRadius: "50%",
-                background: "linear-gradient(135deg, #7C3AED, #0D9488)",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: "18px", marginRight: "12px", flexShrink: 0, marginTop: "4px"
-              }}>🤖</div>
-            )}
+      <div style={{ flex: 1, overflowY: "auto", padding: "28px 24px", maxWidth: "760px", width: "100%", margin: "0 auto" }}>
+        {messages.map((m, i) => (
+          <div key={i} style={{ display: "flex", justifyContent: m.role === "user" ? "flex-end" : "flex-start", marginBottom: "18px", gap: "10px" }}>
+            {m.role === "assistant" && <div style={{ marginTop: "2px" }}><NeuAvatar size={34} /></div>}
             <div style={{
-              maxWidth: "75%",
-              background: msg.role === "user"
-                ? "linear-gradient(135deg, #7C3AED, #0D9488)"
-                : "white",
-              color: msg.role === "user" ? "white" : "#1C1C2E",
-              borderRadius: msg.role === "user" ? "20px 20px 4px 20px" : "20px 20px 20px 4px",
-              padding: "16px 20px",
-              fontSize: "15px",
-              lineHeight: 1.7,
-              boxShadow: msg.role === "user"
-                ? "0 4px 16px rgba(124,58,237,0.3)"
-                : "0 2px 12px rgba(0,0,0,0.06)"
+              maxWidth: "75%", padding: "14px 18px", fontSize: "15px", lineHeight: 1.7, whiteSpace: "pre-wrap",
+              background: m.role === "user" ? "linear-gradient(135deg, #7C3AED, #0D9488)" : "white",
+              color: m.role === "user" ? "white" : "#1C1C2E",
+              borderRadius: m.role === "user" ? "20px 20px 4px 20px" : "20px 20px 20px 4px",
+              boxShadow: m.role === "user" ? "0 4px 16px rgba(124,58,237,0.25)" : "0 2px 12px rgba(0,0,0,0.06)",
             }}>
-              {msg.content}
+              {i === typingIdx ? <Typed text={m.content} onDone={() => setTypingIdx(-1)} onTick={scrollDown} /> : m.content}
             </div>
-            {msg.role === "user" && (
-              <div style={{
-                width: "36px", height: "36px", borderRadius: "50%",
-                background: "#EDE9FE",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: "18px", marginLeft: "12px", flexShrink: 0, marginTop: "4px"
-              }}>👤</div>
-            )}
           </div>
         ))}
 
-        {loading && (
-          <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "20px" }}>
-            <div style={{
-              width: "36px", height: "36px", borderRadius: "50%",
-              background: "linear-gradient(135deg, #7C3AED, #0D9488)",
-              display: "flex", alignItems: "center", justifyContent: "center", fontSize: "18px"
-            }}>🤖</div>
-            <div style={{
-              background: "white", borderRadius: "20px 20px 20px 4px",
-              padding: "16px 20px", boxShadow: "0 2px 12px rgba(0,0,0,0.06)"
-            }}>
-              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                {[0, 1, 2].map(i => (
-                  <div key={i} style={{
-                    width: "8px", height: "8px", borderRadius: "50%",
-                    background: "#7C3AED",
-                    animation: `bounce 1.2s ease-in-out ${i * 0.2}s infinite`
-                  }} />
-                ))}
-                <style>{`@keyframes bounce { 0%,80%,100%{transform:scale(0.7);opacity:0.5} 40%{transform:scale(1);opacity:1} }`}</style>
-              </div>
+        {busy && (
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "18px" }}>
+            <NeuAvatar size={34} state="thinking" />
+            <div style={{ background: "white", borderRadius: "20px 20px 20px 4px", padding: "14px 18px", boxShadow: "0 2px 12px rgba(0,0,0,0.06)", display: "flex", gap: "6px" }}>
+              {[0, 1, 2].map((i) => <span key={i} style={{ width: "8px", height: "8px", borderRadius: "50%", background: "#7C3AED", animation: "ncBounce 1.2s ease-in-out " + i * 0.2 + "s infinite" }} />)}
             </div>
           </div>
         )}
 
-        {done && (
-          <div style={{
-            textAlign: "center", padding: "32px",
-            background: "linear-gradient(135deg, #EDE9FE, #CCFBF1)",
-            borderRadius: "20px", marginTop: "20px"
-          }}>
-            <div style={{ fontSize: "48px", marginBottom: "12px" }}>✨</div>
-            <h3 style={{
-              fontFamily: "'Playfair Display', serif", fontSize: "22px",
-              color: "#1C1C2E", marginBottom: "8px"
-            }}>Session complete!</h3>
-            <p style={{ color: "#6B7280", marginBottom: "24px" }}>
-              You've done something brave today — looking inward.
-            </p>
-            <button
-              onClick={() => router.push("/journal/foryou")}
-              className="btn-primary"
-              style={{ fontSize: "16px", padding: "14px 32px" }}
-            >
-              See your personalized recommendations →
-            </button>
+        {done && typingIdx === -1 && (
+          <div style={{ textAlign: "center", padding: "28px", background: "linear-gradient(135deg, #EDE9FE, #CCFBF1)", borderRadius: "20px", marginTop: "12px" }}>
+            <div style={{ fontSize: "44px", marginBottom: "8px" }}>✨</div>
+            <h3 style={{ fontFamily: "'Playfair Display', serif", fontSize: "22px", color: "#1C1C2E", marginBottom: "6px" }}>Session complete</h3>
+            <p style={{ color: "#6B7280", marginBottom: "20px" }}>You did something brave today: you looked inward.</p>
+            <button onClick={() => router.push("/journal/foryou")} className="btn-primary" style={{ fontSize: "16px", padding: "14px 32px" }}>See your personalized recommendations →</button>
           </div>
         )}
-
         <div ref={bottomRef} />
       </div>
 
-      {/* Input */}
       {!done && (
-        <div style={{
-          background: "white", borderTop: "1px solid #F3F4F6",
-          padding: "20px 24px", boxShadow: "0 -4px 20px rgba(0,0,0,0.04)"
-        }}>
-          <div style={{
-            maxWidth: "760px", margin: "0 auto",
-            display: "flex", gap: "12px", alignItems: "flex-end"
-          }}>
-            <textarea
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Type your response... (Enter to send)"
-              rows={2}
-              className="input-field"
-              style={{ flex: 1, resize: "none", fontSize: "15px", lineHeight: 1.6 }}
-            />
-            <button
-              onClick={handleSend}
-              disabled={loading || !input.trim()}
-              style={{
-                width: "48px", height: "48px", borderRadius: "14px", flexShrink: 0,
-                background: input.trim() ? "linear-gradient(135deg, #7C3AED, #0D9488)" : "#E5E7EB",
-                border: "none", cursor: input.trim() ? "pointer" : "not-allowed",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: "20px", transition: "all 0.2s"
-              }}
-            >→</button>
+        <div style={{ background: "white", borderTop: "1px solid #F3F4F6", padding: "16px 24px" }}>
+          <div style={{ maxWidth: "760px", margin: "0 auto", display: "flex", gap: "10px", alignItems: "flex-end" }}>
+            <textarea value={input} onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
+              placeholder="Type or speak your reply... (Enter to send)" rows={2} className="input-field"
+              style={{ flex: 1, resize: "none", fontSize: "15px", lineHeight: 1.6 }} />
+            <VoiceButton compact onText={(t) => setInput((p) => (p ? p.replace(/\s+$/, "") + " " : "") + t)} />
+            <button onClick={send} disabled={busy || !input.trim() || typingIdx >= 0} style={{
+              width: "44px", height: "44px", borderRadius: "12px", border: "none", flexShrink: 0, fontSize: "20px", color: "white",
+              background: input.trim() ? "linear-gradient(135deg, #7C3AED, #0D9488)" : "#E5E7EB",
+              cursor: input.trim() ? "pointer" : "not-allowed",
+            }}>→</button>
           </div>
         </div>
       )}
